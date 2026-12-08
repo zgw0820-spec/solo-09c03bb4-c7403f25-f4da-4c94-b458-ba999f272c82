@@ -121,6 +121,8 @@ class DialManager:
         self.call_index: dict[str, tuple[str, str]] = {}
         self.inbox: asyncio.Queue[tuple[SipMessage, tuple[str, int], bytes]] = asyncio.Queue()
         self._worker: asyncio.Task | None = None
+        # 忙灯订阅管理器（main  lifespan 中注入）；非试拨 Call-ID 的报文（SUBSCRIBE/NOTIFY）转它
+        self.blf: Any = None
 
     # ---------- 生命周期 ----------
     def start_worker(self) -> None:
@@ -503,6 +505,9 @@ class DialManager:
         cid = msg.header("Call-ID")
         loc = self.call_index.get(cid or "") if cid else None
         if loc is None:
+            # 非试拨对话报文：交给忙灯订阅管理器（SUBSCRIBE 200 / NOTIFY 等）
+            if self.blf is not None and await self.blf.handle_message(msg, addr, raw):
+                return
             log.warning("未匹配的 SIP 报文 call-id=%s from=%s", cid, addr)
             return
         sid, slot = loc

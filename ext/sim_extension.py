@@ -19,19 +19,28 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 # 允许在仓库内直接以 `python ext/sim_extension.py` 运行（sipkit 在仓库根）
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from sipkit.sipmsg import SipMessage, new_tag, parse_message, serialize_message  # noqa: E402
+from sipkit.sipmsg import (  # noqa: E402
+    SipMessage,
+    new_branch,
+    new_tag,
+    parse_message,
+    parse_name_addr,
+    serialize_message,
+)
 
 EXT_NUMBER = os.environ.get("EXT_NUMBER", "1001")
 EXT_NAME = os.environ.get("EXT_NAME", "一号分机")
@@ -39,6 +48,11 @@ SIP_PORT = int(os.environ.get("SIP_PORT", "5060"))
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "8080"))
 CONTACT_HOST = os.environ.get("CONTACT_HOST", "127.0.0.1")
 CONTACT_PORT = int(os.environ.get("CONTACT_PORT", str(SIP_PORT)))
+# 交付演示默认让 ext1 的首份 NOTIFY 先于 SUBSCRIBE 200 发出，
+# 以验证订阅方“NOTIFY 先到也能显示初始状态”的健壮性（置 0 则按 200→NOTIFY 常规顺序）
+NOTIFY_INITIAL_FIRST = os.environ.get("NOTIFY_INITIAL_FIRST", "0") == "1"
+
+DIALOG_INFO_NS = "urn:ietf:params:xml:ns:dialog-info"
 
 REASON_PHRASES = {
     100: "Trying",
@@ -53,6 +67,7 @@ REASON_PHRASES = {
     486: "Busy Here",
     487: "Request Terminated",
     488: "Not Acceptable Here",
+    489: "Bad Event",
     500: "Server Internal Error",
     503: "Service Unavailable",
     603: "Decline",
@@ -66,6 +81,12 @@ DEFAULT_CFG = {
     "reject_code": 486,
     "late_delay": 0.8,
 }
+
+
+def via_branch(via_value: str) -> str:
+    """从 Via 头取值中提取 branch 参数（用于区分对话内 ACK 与事务 ACK）。"""
+    m = re.search(r"branch=([^;]+)", via_value or "")
+    return m.group(1).strip() if m else ""
 
 
 class SignalingLog:
@@ -113,6 +134,43 @@ class CallState:
         self.cancel_event = threading.Event()
         self.last_response: bytes | None = None
         self.flow_thread: threading.Thread | None = None
+        # BLF 状态钩子
+        self.ringing: bool = False        # 已发 180
+        self.answer_sent: bool = False   # 已对 INVITE 发 200
+        self.confirmed: bool = False      # 收到对 200 的对话内 ACK（接听确认）-> 占线
+        self.terminated: bool = False     # 收到对应 BYE -> 空闲
+
+
+class NotifyJob:
+    """一份待确认 NOTIFY 的重传任务：同一报文（同 Via branch/CSeq/version）按 T1 倍增重发。"""
+
+    def __init__(self, data: bytes, text: str, dest: tuple[str, int], cseq_num: int):
+        self.data = data
+        self.text = text
+        self.dest = dest
+        self.cseq_num = cseq_num
+        self.acked = threading.Event()   # 收到匹配 CSeq 的 2xx 时置位
+        self.dead = threading.Event()    # 订阅销毁时置位
+        self.attempts = 0
+
+
+class Subscription:
+    """一个 dialog 事件订阅（由 Web 的 SUBSCRIBE 建立，按 Call-ID 索引）。"""
+
+    def __init__(self, call_id: str, req: SipMessage, addr: tuple[str, int],
+                 to_tag: str, expires: int):
+        self.call_id = call_id
+        self.req = req                  # 最近一次 SUBSCRIBE（取 From/Contact 等）
+        self.addr = addr               # SUBSCRIBE 源地址（NOTIFY/200 回送目的）
+        self.to_tag = to_tag           # 本分机作为 notifier 的 tag（200 的 To tag / NOTIFY 的 From tag）
+        self.expires = expires
+        self.version = 0               # dialog-info version，每份 NOTIFY 严格递增
+        self.cseq_next = 1             # 本端发出的 NOTIFY CSeq 序号（每个方向独立编号）
+        self.jobs: dict[int, NotifyJob] = {}
+        self.lock = threading.Lock()
+        self.alive = True
+        self.expiry_generation = 0
+        self.expire_thread: threading.Thread | None = None
 
 
 class SimState:
@@ -120,6 +178,8 @@ class SimState:
         self.lock = threading.Lock()
         self.cfg: dict = dict(DEFAULT_CFG)
         self.calls: dict[str, CallState] = {}
+        # BLF 订阅按 SUBSCRIBE 的 Call-ID 索引；/reset 不清空订阅（试拨前的订阅要跨拨号保留）
+        self.subscriptions: dict[str, Subscription] = {}
         self.log = SignalingLog()
 
     def get_cfg(self) -> dict:
@@ -203,7 +263,9 @@ class SipSimulator:
             try:
                 if msg.is_request():
                     self.handle_request(msg, addr)
-                # 分机是 UAS，不应收到响应；若收到（例如串包）已记录日志
+                elif msg.is_response():
+                    # 分机作为 NOTIFY 的 UAC，会收到 Web 回的 200（确认通知）
+                    self.handle_response(msg, addr)
             except Exception:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
@@ -226,10 +288,34 @@ class SipSimulator:
         elif method == "BYE":
             self.on_bye(msg, addr)
         elif method == "ACK":
-            # ACK 无需应答；日志已记录
-            return
+            # ACK 无需应答；但要区分“对 200 的对话内 ACK”（-> 报占线）
+            self.on_ack(msg, cid)
+        elif method == "SUBSCRIBE":
+            self.on_subscribe(msg, addr)
         else:
             self.send_message(self.build_response(msg, 501), addr)
+
+    def handle_response(self, msg: SipMessage, addr: tuple[str, int]) -> None:
+        """处理对本端 NOTIFY 的响应：2xx 确认对应重传任务停止。"""
+        cid = msg.header("Call-ID", "") or ""
+        cseq = msg.header("CSeq", "") or ""
+        parts = cseq.split(" ", 1)
+        method = parts[1] if len(parts) == 2 else cseq
+        if method != "NOTIFY":
+            return
+        try:
+            cseq_num = int(parts[0]) if parts else -1
+        except ValueError:
+            cseq_num = -1
+        with self.state.lock:
+            sub = self.state.subscriptions.get(cid)
+        if sub is None or cseq_num < 0:
+            return
+        with sub.lock:
+            job = sub.jobs.get(cseq_num)
+            if job is not None and msg.status_code is not None and 200 <= msg.status_code < 300:
+                job.acked.set()
+                sub.jobs.pop(cseq_num, None)
 
     def on_invite(self, req: SipMessage, addr: tuple[str, int], cid: str) -> None:
         with self.state.lock:
@@ -275,14 +361,44 @@ class SipSimulator:
     def on_bye(self, req: SipMessage, addr: tuple[str, int]) -> None:
         ok = self.build_response(req, 200)
         self.send_message(ok, addr)
+        # 收到对应 BYE：对话结束 -> 忙灯回到空闲（发完整 dialog-info NOTIFY）
+        cid = req.header("Call-ID", "") or ""
+        with self.state.lock:
+            call = self.state.calls.get(cid)
+            if call is not None:
+                call.terminated = True
+                call.confirmed = False
+        self._notify_all_subscriptions("call-bye")
+
+    def on_ack(self, req: SipMessage, cid: str) -> None:
+        """区分两类 ACK：
+
+        * 对 200 OK 的对话内 ACK：Web 使用**新 Via branch**、携带本端 To tag，
+          送往 200 的 Contact —— 收到它表示接听确认，分机进入占线；
+        * 对非 2xx 终态（487/4xx…）的事务 ACK：复用 INVITE 顶层 Via branch。
+        """
+        with self.state.lock:
+            call = self.state.calls.get(cid)
+        if call is None:
+            return
+        ack_branch = via_branch(req.header("Via", "") or "")
+        inv_branch = via_branch(call.request.header("Via", "") or "")
+        is_dialog_ack = bool(ack_branch) and ack_branch != inv_branch
+        if is_dialog_ack and call.answer_sent and not call.confirmed:
+            call.confirmed = True
+            call.terminated = False
+            self._notify_all_subscriptions("call-answered-ack")
 
     # ---- 各行为的呼叫流程 ----
     def _send_ringing(self, call: CallState, req: SipMessage, addr) -> None:
+        call.ringing = True
         ring = self.build_response(req, 180, to_tag=call.to_tag)
         call.last_response = self.send_message(ring, addr)
 
     def _send_invite_final(self, call: CallState, req: SipMessage, addr, code: int,
                             contact: bool = False) -> bytes:
+        if code == 200:
+            call.answer_sent = True
         resp = self.build_response(req, code, to_tag=call.to_tag, contact=contact)
         data = self.send_message(resp, addr)
         call.last_response = data
@@ -355,6 +471,208 @@ class SipSimulator:
             import traceback
             traceback.print_exc()
 
+    # ---------------- BLF：SUBSCRIBE / NOTIFY(dialog-info) ----------------
+    def on_subscribe(self, req: SipMessage, addr: tuple[str, int]) -> None:
+        """处理忙灯订阅：回 200 并发送首份完整 dialog-info NOTIFY。"""
+        cid = req.header("Call-ID", "") or ""
+        event = (req.header("Event", "") or "").strip().lower()
+        if event and event.split(";", 1)[0].strip() != "dialog":
+            self.send_message(self.build_response(req, 489), addr)
+            return
+        try:
+            expires = int((req.header("Expires") or "60").split(";", 1)[0].strip())
+        except ValueError:
+            expires = 60
+        expires = max(0, min(expires, 3600))
+
+        with self.state.lock:
+            sub = self.state.subscriptions.get(cid)
+            created = sub is None
+            if created:
+                sub = Subscription(cid, req, addr, new_tag(), expires)
+                self.state.subscriptions[cid] = sub
+            else:
+                sub.req = req
+                sub.addr = addr
+                sub.expires = expires
+                sub.expiry_generation += 1
+
+        if expires == 0:
+            # 主动退订：200 + 最后一份 terminated NOTIFY，然后移除订阅
+            ok = self._build_subscribe_ok(req, sub, 0)
+            self.send_message(ok, addr)
+            self._send_notify(sub, reason="unsubscribe",
+                              subscription_state="terminated", reason_param="deactivated")
+            with self.state.lock:
+                self.state.subscriptions.pop(cid, None)
+            sub.alive = False
+            for job in list(sub.jobs.values()):
+                job.dead.set()
+            return
+
+        ok = self._build_subscribe_ok(req, sub, expires)
+        if created and NOTIFY_INITIAL_FIRST:
+            # 交付演示刻意让首份 NOTIFY 先于 SUBSCRIBE 200 上线，
+            # 验证 Web 端“NOTIFY 先到也要显示初始状态”。
+            self._send_notify(sub, reason="initial")
+            self.send_message(ok, addr)
+        else:
+            self.send_message(ok, addr)
+            self._send_notify(sub, reason="initial" if created else "refresh")
+
+        gen = sub.expiry_generation
+        thread = threading.Thread(
+            target=self._subscription_expiry, args=(sub, gen),
+            name=f"sub-exp-{EXT_NUMBER}-{cid[:8]}", daemon=True,
+        )
+        sub.expire_thread = thread
+        thread.start()
+
+    def _build_subscribe_ok(self, req: SipMessage, sub: Subscription,
+                            expires: int) -> SipMessage:
+        ok = self.build_response(req, 200, to_tag=sub.to_tag, contact=True)
+        ok.headers.append(("Expires", str(expires)))
+        return ok
+
+    def _subscription_expiry(self, sub: Subscription, gen: int) -> None:
+        time.sleep(max(1, sub.expires))
+        if not sub.alive or sub.expiry_generation != gen:
+            return
+        with self.state.lock:
+            if self.state.subscriptions.get(sub.call_id) is not sub:
+                return
+        try:
+            self._send_notify(sub, reason="expiry",
+                              subscription_state="terminated", reason_param="timeout")
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+        with self.state.lock:
+            self.state.subscriptions.pop(sub.call_id, None)
+        sub.alive = False
+        for job in list(sub.jobs.values()):
+            job.dead.set()
+
+    def _notify_all_subscriptions(self, reason: str) -> None:
+        with self.state.lock:
+            subs = [s for s in self.state.subscriptions.values() if s.alive]
+        for sub in subs:
+            try:
+                self._send_notify(sub, reason=reason)
+            except Exception:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+
+    def _build_dialog_info(self, version: int) -> bytes:
+        """生成完整（state=full）RFC 4235 dialog-info：包含本端全部呼叫 dialog。"""
+        with self.state.lock:
+            calls = list(self.state.calls.values())
+        entity = f"sip:{EXT_NUMBER}@{CONTACT_HOST}:{CONTACT_PORT}"
+        parts = [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<dialog-info xmlns="{DIALOG_INFO_NS}" version="{version}" '
+            f'state="full" entity="{xml_escape(entity)}">',
+        ]
+        for call in calls:
+            if call.terminated:
+                dstate = "terminated"
+            elif call.confirmed:
+                dstate = "confirmed"
+            elif call.ringing or call.answer_sent:
+                dstate = "early"
+            else:
+                dstate = "trying"
+            cid_esc = xml_escape(call.call_id)
+            caller_uri = ""
+            pa = parse_name_addr(call.request.header("From", "") or "")
+            if pa.get("uri"):
+                caller_uri = xml_escape(pa["uri"])
+            parts.append(
+                f'<dialog id="{xml_escape(call.call_id[:24])}" call-id="{cid_esc}" '
+                f'direction="recipient">'
+                f"<state>{dstate}</state>"
+                f"<remote><identity>{caller_uri}</identity></remote>"
+                f"<local><identity>{xml_escape(entity)}</identity></local>"
+                f"</dialog>"
+            )
+        parts.append("</dialog-info>")
+        return ("\r\n".join(parts) + "\r\n").encode("utf-8")
+
+    def _send_notify(self, sub: Subscription, *, reason: str,
+                     subscription_state: str = "active",
+                     reason_param: str | None = None) -> SipMessage:
+        """发送一份完整 NOTIFY（新版本号/新 CSeq/新 Via branch），并启动未确认重传。"""
+        with sub.lock:
+            sub.version += 1
+            version = sub.version
+            cseq_num = sub.cseq_next
+            sub.cseq_next += 1
+
+        body = self._build_dialog_info(version)
+        request_uri = f"sip:{EXT_NUMBER}@{CONTACT_HOST}:{CONTACT_PORT}"
+        contact_val = sub.req.header("Contact", "") or ""
+        if contact_val:
+            pa = parse_name_addr(contact_val)
+            if pa.get("uri", "").startswith("sip:"):
+                request_uri = pa["uri"]
+
+        if subscription_state == "active":
+            state_hdr = f"active;expires={sub.expires}"
+        elif reason_param:
+            state_hdr = f"{subscription_state};reason={reason_param}"
+        else:
+            state_hdr = subscription_state
+
+        msg = SipMessage(
+            method="NOTIFY",
+            request_uri=request_uri,
+            headers=[
+                ("Via", f"SIP/2.0/UDP {CONTACT_HOST}:{CONTACT_PORT};branch={new_branch()};rport"),
+                ("From", f'"{EXT_NAME}" <sip:{EXT_NUMBER}@{CONTACT_HOST}:{CONTACT_PORT}>'
+                         f";tag={sub.to_tag}"),
+                # NOTIFY 的 To 即 SUBSCRIBE 的 From（含订阅方 tag）
+                ("To", sub.req.header("From", "") or ""),
+                ("Call-ID", sub.call_id),
+                ("CSeq", f"{cseq_num} NOTIFY"),
+                ("Event", "dialog"),
+                ("Subscription-State", state_hdr),
+                ("Contact", f"<sip:{EXT_NUMBER}@{CONTACT_HOST}:{CONTACT_PORT}>"),
+                ("Content-Type", "application/dialog-info+xml"),
+                ("Max-Forwards", "70"),
+                ("User-Agent", f"SimExt-{EXT_NUMBER}/1.0 BLF ({reason})"),
+            ],
+            body=body,
+        )
+        data = serialize_message(msg)
+        self.sock.sendto(data, sub.addr)
+        self.state.log.add("send", f"{sub.addr[0]}:{sub.addr[1]}",
+                           data.decode("utf-8", "replace"))
+        job = NotifyJob(data, data.decode("utf-8", "replace"), sub.addr, cseq_num)
+        with sub.lock:
+            sub.jobs[cseq_num] = job
+        rtx = threading.Thread(
+            target=self._notify_retransmit, args=(sub, job),
+            name=f"notify-rtx-{EXT_NUMBER}-c{cseq_num}", daemon=True,
+        )
+        rtx.start()
+        return msg
+
+    def _notify_retransmit(self, sub: Subscription, job: NotifyJob) -> None:
+        """未收到匹配 200 时按 T1=0.5s 起倍增重发同一 NOTIFY（同字节/同 branch/CSeq）。"""
+        interval = 0.5
+        for _ in range(10):
+            if job.acked.wait(interval):
+                return
+            if job.dead.is_set() or not sub.alive:
+                return
+            try:
+                self.sock.sendto(job.data, job.dest)
+            except OSError:
+                return
+            job.attempts += 1
+            self.state.log.add("send", f"{job.dest[0]}:{job.dest[1]}", job.text)
+            interval = min(interval * 2, 4.0)
+
 
 # ---------------- HTTP 控制接口 ----------------
 def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
@@ -380,8 +698,20 @@ def make_handler(state: SimState) -> type[BaseHTTPRequestHandler]:
             elif parsed.path == "/state":
                 with state.lock:
                     calls = len(state.calls)
+                    subs = []
+                    for s in state.subscriptions.values():
+                        with s.lock:
+                            pending = sorted(s.jobs.keys())
+                        subs.append({
+                            "call_id": s.call_id,
+                            "expires": s.expires,
+                            "dialog_version": s.version,
+                            "pending_notifies": pending,
+                            "alive": s.alive,
+                        })
                 self._send_json({"ext": EXT_NUMBER, "name": EXT_NAME,
-                                 "cfg": state.get_cfg(), "active_calls": calls})
+                                 "cfg": state.get_cfg(), "active_calls": calls,
+                                 "subscriptions": subs})
             elif parsed.path == "/signaling":
                 qs = parse_qs(parsed.query)
                 try:

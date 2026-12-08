@@ -24,16 +24,20 @@ trap cleanup EXIT INT TERM
 
 start_ext() {
   local key="$1" number="$2" name="$3" sip_port="$4" http_port="$5"
+  local notify_first="${6:-0}"
   EXT_NUMBER="$number" EXT_NAME="$name" \
   SIP_PORT="$sip_port" HTTP_PORT="$http_port" \
   CONTACT_HOST="127.0.0.1" CONTACT_PORT="$sip_port" \
+  NOTIFY_INITIAL_FIRST="$notify_first" \
     "$PY" "$ROOT/ext/sim_extension.py" >"$LOG_DIR/$key.log" 2>&1 &
   PIDS+=("$!")
   echo "[run_local] $key  SIP/UDP 127.0.0.1:$sip_port  HTTP http://127.0.0.1:$http_port  log=$LOG_DIR/$key.log"
 }
 
-start_ext ext1 1001 "一号分机" 5061 8081
-start_ext ext2 1002 "二号分机" 5062 8082
+# ext1（一号 1001，忙灯监控对象）刻意让首份 NOTIFY 先于 SUBSCRIBE 200，
+# 用于验证忙灯对乱序首报的健壮性；ext2 保持常规 200→NOTIFY 顺序。
+start_ext ext1 1001 "一号分机" 5061 8081 1
+start_ext ext2 1002 "二号分机" 5062 8082 0
 
 # 等待分机控制接口
 for port in 8081 8082; do

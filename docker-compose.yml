@@ -57,6 +57,9 @@ services:
       HTTP_PORT: "8080"
       CONTACT_HOST: "ext1"
       CONTACT_PORT: "5060"
+      # 忙灯演示：首份 dialog-info NOTIFY 先于 SUBSCRIBE 的 200 发出，
+      # 验证 Web 端“NOTIFY 先到也显示初始状态”
+      NOTIFY_INITIAL_FIRST: "1"
     ports:
       - "8081:8080"
       - "15061:5060/udp"

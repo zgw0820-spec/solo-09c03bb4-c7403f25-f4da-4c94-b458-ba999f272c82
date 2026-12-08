@@ -12,7 +12,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import EXTENSIONS
 from .ctrl_http import http_json
-from .models import DialRequest
+from .blf import BlfManager
+from .models import BlfControlRequest, BlfSubscribeRequest, DialRequest
 from .orchestrator import DialManager
 from .sip_endpoint import SIPEndpoint
 
@@ -31,15 +32,20 @@ async def lifespan(app: FastAPI):
 
     endpoint = SIPEndpoint(SIP_BIND_HOST, SIP_BIND_PORT)
     await endpoint.start()
+    blf = BlfManager(endpoint)
     manager = DialManager(endpoint)
+    # 非试拨 Call-ID 的 SIP 报文（SUBSCRIBE 200 / NOTIFY）由收信 worker 转给 blf
+    manager.blf = blf
     endpoint.on_message = lambda msg, addr, raw: manager.inbox.put_nowait((msg, addr, raw))
     manager.start_worker()
     app.state.manager = manager
+    app.state.blf = blf
     log.info("DutyDial web ready; extensions=%s",
              {k: f"{t.sip_host}:{t.sip_port}" for k, t in EXTENSIONS.items()})
     try:
         yield
     finally:
+        await blf.aclose()
         await manager.aclose()
         endpoint.close()
 
@@ -63,6 +69,40 @@ async def index() -> FileResponse:
 async def api_state() -> dict:
     manager: DialManager = app.state.manager
     return manager.public_state()
+
+
+# ---------------- 一号分机忙灯（BLF / SUBSCRIBE+NOTIFY dialog-info） ----------------
+@app.get("/api/blf/state")
+async def api_blf_state() -> dict:
+    blf: BlfManager = app.state.blf
+    return blf.public_state()
+
+
+@app.post("/api/blf/subscribe")
+async def api_blf_subscribe(req: BlfSubscribeRequest) -> dict:
+    blf: BlfManager = app.state.blf
+    try:
+        return await blf.subscribe(req.key, req.expires, req.drop_busy_ack)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"未知分机 {req.key}") from None
+
+
+@app.post("/api/blf/unsubscribe")
+async def api_blf_unsubscribe(req: BlfControlRequest) -> dict:
+    blf: BlfManager = app.state.blf
+    try:
+        return await blf.unsubscribe(req.key)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"分机 {req.key} 没有进行中的忙灯订阅") from None
+
+
+@app.post("/api/blf/settings")
+async def api_blf_settings(req: BlfControlRequest) -> dict:
+    blf: BlfManager = app.state.blf
+    try:
+        return blf.set_fault(req.key, req.drop_busy_ack)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"分机 {req.key} 没有进行中的忙灯订阅") from None
 
 
 @app.post("/api/dial")

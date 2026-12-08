@@ -12,7 +12,7 @@
       <span class="brand-mark">🛠</span>
       <div>
         <h1>维修值班台 · 双分机试拨</h1>
-        <p class="sub">SIP/UDP 信令演示 · 首拨 1001 → 补拨 1002 · 首接听决胜 · 落选撤销/BYE</p>
+        <p class="sub">SIP/UDP 信令演示 · 首拨 1001 → 补拨 1002 · 首接听决胜 · 落选撤销/BYE · 一号 1001 忙灯（SUBSCRIBE/NOTIFY dialog-info）</p>
       </div>
     </div>
     <div class="top-meta">
@@ -24,6 +24,43 @@
   <main class="layout">
     <!-- 左：控制台 -->
     <section class="panel control-panel">
+      <!-- 一号分机 1001 忙灯（BLF：SUBSCRIBE + dialog-info NOTIFY） -->
+      <div class="blf-card" id="blfCard">
+        <div class="blf-head">
+          <span class="blf-lamp lamp-unknown" id="blfLamp" title="一号分机 1001 忙灯">
+            <span class="blf-bulb" id="blfBulb"></span>
+          </span>
+          <div class="blf-title">
+            <h2>一号分机 1001 · 忙灯</h2>
+            <p class="blf-state-text" id="blfStateText">未知 · 尚未订阅</p>
+          </div>
+          <span class="blf-version" id="blfVersion">NOTIFY v—</span>
+        </div>
+
+        <div class="blf-controls">
+          <label class="blf-expires">
+            <span>短时订阅时长</span>
+            <select id="blfExpires">
+              <option value="10">10 秒（到期测试）</option>
+              <option value="30" selected>30 秒</option>
+              <option value="60">60 秒</option>
+              <option value="180">3 分钟</option>
+              <option value="300">5 分钟</option>
+            </select>
+          </label>
+          <button id="blfSubscribeBtn" class="btn primary blf-sub-btn" type="button">🔔 开启忙灯订阅</button>
+          <button id="blfUnsubBtn" class="btn danger blf-unsub-btn" type="button" disabled>退订</button>
+        </div>
+
+        <label class="blf-fault">
+          <input type="checkbox" id="blfFault" />
+          <span>故障注入：让本端<b>漏回占线 NOTIFY 的首个 200</b>（分机应补发未确认通知）</span>
+        </label>
+
+        <div class="blf-meta" id="blfMeta">订阅未开启。值班员可在试拨前开启短时订阅，先看 1001 空闲，再拨号演示占线/回闲。</div>
+        <ul class="blf-events" id="blfEvents"></ul>
+      </div>
+
       <h2>试拨参数</h2>
       <div class="param-row">
         <label>
@@ -122,6 +159,7 @@
           <button class="btn ghost" data-preset="lateCancel">⑥ 撤销后迟到应答<br><small>ACK+BYE 落选路</small></button>
           <button class="btn ghost" data-preset="race">⑦ 两路近乎同接<br><small>先应答者胜</small></button>
           <button class="btn ghost" data-preset="lateDeadline">⑧ 超时后迟到应答<br><small>仍按落选处理</small></button>
+          <button class="btn ghost preset-wide" data-preset="blfDemo">⑨ 一号忙灯演示<br><small>先开忙灯订阅 → 本预设让 1001 接听 → 点挂断看灯回空闲</small></button>
         </div>
       </div>
     </section>
@@ -151,6 +189,7 @@
       <div class="panel sig-panel">
         <div class="sig-tabs">
           <button class="sig-tab active" data-tab="web">本端 SIP 栈 <span class="count" id="count-web">0</span></button>
+          <button class="sig-tab" data-tab="blf">忙灯订阅 <span class="count" id="count-blf">0</span></button>
           <button class="sig-tab" data-tab="ext1">分机一 1001 实收 <span class="count" id="count-ext1">0</span></button>
           <button class="sig-tab" data-tab="ext2">分机二 1002 实收 <span class="count" id="count-ext2">0</span></button>
           <span class="sig-auto">自动刷新 1s</span>
@@ -163,6 +202,8 @@
   <footer class="footer">
     仅演示 SIP 信令流程（无 RTP/媒体）。模拟分机由 Docker Compose 中两个独立容器提供，
     可在页内配置拒接 / 延迟接听 / 撤销后应答；各分机实收信令见对应标签页。
+    一号忙灯走 SIP SUBSCRIBE + dialog 事件 NOTIFY（RFC 4235 dialog-info），
+    支持首报乱序、NOTIFY 重传补发、版本去旧与订阅到期未知。
   </footer>
 
   <script src="/static/app.js"></script>
